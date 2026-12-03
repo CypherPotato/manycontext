@@ -34,8 +34,8 @@ try {
         return;
     }
 
-    if ($path === '/mcp') {
-        (new McpController($repository, $aivax))->handle($method);
+    if ($path === '/mcp' || preg_match('#\A/mcp/([A-Za-z0-9_-]+)/?\z#', $path, $mcpRoute)) {
+        (new McpController($repository, $aivax))->handle($method, $mcpRoute[1] ?? null);
         return;
     }
 

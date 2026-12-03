@@ -118,6 +118,12 @@ final class Repository
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS mcp_tool_usage (
+                user_id TEXT PRIMARY KEY,
+                window_end INTEGER NOT NULL,
+                calls INTEGER NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -308,6 +314,25 @@ final class Repository
             $this->db->rollBack();
             throw $error;
         }
+    }
+
+    public function consumeMcpToolQuota(string $userId, int $windowSeconds, int $maxCalls): bool
+    {
+        $now = time();
+        $stmt = $this->db->prepare('
+            INSERT INTO mcp_tool_usage (user_id, window_end, calls) VALUES (:user_id, :window_end, 1)
+            ON CONFLICT(user_id) DO UPDATE SET
+                window_end = CASE WHEN window_end <= :now THEN excluded.window_end ELSE window_end END,
+                calls = CASE WHEN window_end <= :now THEN 1 ELSE calls + 1 END
+            WHERE window_end <= :now OR calls < :max_calls
+        ');
+        $stmt->bindValue(':user_id', $userId);
+        $stmt->bindValue(':window_end', $now + $windowSeconds, PDO::PARAM_INT);
+        $stmt->bindValue(':now', $now, PDO::PARAM_INT);
+        $stmt->bindValue(':max_calls', $maxCalls, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->rowCount() === 1;
     }
 
     public function setting(string $key): ?string
