@@ -60,7 +60,11 @@ Nunca publique `config.ini`, `storage/`, chaves ou backups: o SQLite contém PIN
 
 ## API e MCP
 
-A API `/api/projects` usa sessão autenticada por PIN. O endpoint `/mcp` usa a chave individual em `Authorization: Bearer <chave>` e oferece descoberta de ferramentas com `tools/list`. As permissões de projeto são aplicadas em ambos.
+A API `/api/projects` usa sessão autenticada por PIN. O MCP usa a chave individual e respeita as mesmas permissões de projeto. Prefira `Authorization: Bearer <chave>` em `/mcp`. O cabeçalho `X-MCP-Token` e a URL `/mcp?token=<chave>` continuam disponíveis para clientes existentes.
+
+Para clientes que só aceitam uma URL de servidor, use `https://SEU_DOMINIO/mcp/SUA_CHAVE_MCP` com transporte **Streamable HTTP**, sem configurar autenticação separada no cliente. O servidor valida a chave que está no caminho. Use HTTPS e confirme que o proxy e o servidor não registram o caminho completo nem a query nos logs antes de usar uma chave real: URLs contêm a credencial.
+
+O endpoint aceita o núcleo stateless do [MCP `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28): `server/discover`, `tools/list` e `tools/call` por POST com metadados em cada requisição, sem handshake. Clientes legados continuam usando `initialize` com `2025-06-18`. As chamadas de ferramenta têm um limite de 120 por usuário em 60 segundos. Se houver proxy reverso, preserve o `Host` público e configure o servidor para o PHP reconhecer o HTTPS; o MCP rejeita um `Origin` diferente da origem do endpoint.
 
 Renomear um projeto, sem mudar seu ID:
 

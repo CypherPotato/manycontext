@@ -4,6 +4,14 @@ namespace ManyContext;
 
 final class McpController
 {
+    private const LEGACY_VERSION = '2025-06-18';
+    private const MODERN_VERSION = '2026-07-28';
+    private const META_PREFIX = 'io.modelcontextprotocol/';
+    private const SERVER_INFO = ['name' => 'manycontext-php', 'version' => '0.1.0'];
+    private const CAPABILITIES = ['tools' => ['listChanged' => false]];
+    private const TOOL_QUOTA_WINDOW_SECONDS = 60;
+    private const TOOL_QUOTA_MAX_CALLS = 120;
+
     private ?array $user = null;
 
     public function __construct(
@@ -12,34 +20,60 @@ final class McpController
     ) {
     }
 
-    public function handle(string $method): void
+    public function handle(string $method, ?string $pathToken): void
     {
+        header('Cache-Control: no-store');
+        header('Referrer-Policy: no-referrer');
+
+        $origin = $_SERVER['HTTP_ORIGIN'] ?? null;
+        if ($origin !== null && strcasecmp($origin . '/', $this->absoluteUrl('/')) !== 0) {
+            $this->jsonRpc(null, null, ['code' => -32600, 'message' => 'Invalid Origin.'], 403);
+            return;
+        }
+
         if ($method === 'OPTIONS') {
-            header('Access-Control-Allow-Headers: Authorization, Content-Type, MCP-Protocol-Version, X-MCP-Token');
+            header('Access-Control-Allow-Headers: Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-MCP-Token');
             header('Access-Control-Allow-Methods: POST, OPTIONS');
             http_response_code(204);
             return;
         }
 
         if ($method !== 'POST') {
+            header('Allow: POST, OPTIONS');
             $this->jsonRpc(null, null, ['code' => -32600, 'message' => 'MCP endpoint expects POST requests.'], 405);
             return;
         }
 
-        $raw = file_get_contents('php://input');
-        $payload = json_decode($raw ?: '', true);
-        if (!is_array($payload)) {
+        $raw = file_get_contents('php://input') ?: '';
+        $payload = json_decode($raw);
+        if (json_last_error() !== JSON_ERROR_NONE) {
             $this->jsonRpc(null, null, ['code' => -32700, 'message' => 'Parse error.'], 400);
             return;
         }
+        if (!$payload instanceof \stdClass && !is_array($payload)) {
+            $this->jsonRpc(null, null, ['code' => -32600, 'message' => 'Invalid request.'], 400);
+            return;
+        }
 
-        if (!$this->authorized()) {
-            $id = $payload['id'] ?? null;
+        $id = $payload->id ?? null;
+        if (!$this->authorized($pathToken)) {
+            header('WWW-Authenticate: Bearer realm="ManyContext"');
             $this->jsonRpc($id, null, ['code' => -32001, 'message' => 'Unauthorized.'], 401);
             return;
         }
 
-        $isBatch = array_is_list($payload);
+        $headerVersion = $_SERVER['HTTP_MCP_PROTOCOL_VERSION'] ?? null;
+        if ($this->isModernRequest($payload, $headerVersion)) {
+            $this->handleModernRequest($payload, $headerVersion);
+            return;
+        }
+        if ($headerVersion !== null && $headerVersion !== self::LEGACY_VERSION) {
+            $this->jsonRpc($id, null, ['code' => -32602, 'message' => 'Unsupported legacy protocol version.'], 400);
+            return;
+        }
+
+        $isBatch = is_array($payload);
+        $payload = json_decode($raw, true);
         $requests = $isBatch ? $payload : [$payload];
         $responses = [];
         foreach ($requests as $request) {
@@ -57,6 +91,146 @@ final class McpController
         Http::json(200, $isBatch ? $responses : $responses[0]);
     }
 
+    private function isModernRequest(\stdClass|array $payload, ?string $headerVersion): bool
+    {
+        if (isset($_SERVER['HTTP_MCP_METHOD']) || isset($_SERVER['HTTP_MCP_NAME'])
+            || ($headerVersion !== null && strcmp($headerVersion, self::MODERN_VERSION) >= 0)) {
+            return true;
+        }
+
+        $requests = is_array($payload) ? $payload : [$payload];
+        foreach ($requests as $request) {
+            $version = $request->params->_meta->{self::META_PREFIX . 'protocolVersion'} ?? null;
+            if (is_string($version) && strcmp($version, self::MODERN_VERSION) >= 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function handleModernRequest(\stdClass|array $request, ?string $headerVersion): void
+    {
+        $id = $request->id ?? null;
+        $method = $request->method ?? null;
+        if (!$request instanceof \stdClass || ($request->jsonrpc ?? null) !== '2.0' || !is_string($method)
+            || (property_exists($request, 'id') && !is_string($id) && !is_int($id))) {
+            $this->jsonRpc(null, null, ['code' => -32600, 'message' => 'Invalid request.'], 400);
+            return;
+        }
+
+        $params = $request->params ?? null;
+        $meta = $params->_meta ?? null;
+        $version = $meta->{self::META_PREFIX . 'protocolVersion'} ?? null;
+        $clientCapabilities = $meta->{self::META_PREFIX . 'clientCapabilities'} ?? null;
+        $target = match ($method) {
+            'tools/call', 'prompts/get' => $params->name ?? null,
+            'resources/read' => $params->uri ?? null,
+            default => null,
+        };
+
+        if ($headerVersion === null || !preg_match('/\A\d{4}-\d{2}-\d{2}\z/', $headerVersion)
+            || ($_SERVER['HTTP_MCP_METHOD'] ?? null) !== $method
+            || (is_string($version) && $headerVersion !== $version)
+            || (in_array($method, ['tools/call', 'prompts/get', 'resources/read'], true)
+                && !$this->matchesNameHeader($target))) {
+            $this->jsonRpc($id, null, ['code' => -32020, 'message' => 'Missing or mismatched MCP request headers.'], 400);
+            return;
+        }
+
+        if (!is_string($version) || !$clientCapabilities instanceof \stdClass) {
+            $this->jsonRpc($id, null, ['code' => -32602, 'message' => 'Invalid or missing MCP request metadata.'], 400);
+            return;
+        }
+
+        $supported = [self::MODERN_VERSION, self::LEGACY_VERSION];
+        if ($version !== self::MODERN_VERSION) {
+            $this->jsonRpc($id, null, [
+                'code' => -32022,
+                'message' => 'Unsupported protocol version.',
+                'data' => ['supported' => $supported, 'requested' => $version],
+            ], 400);
+            return;
+        }
+
+        if (!property_exists($request, 'id') && str_starts_with($method, 'notifications/')) {
+            http_response_code(202);
+            return;
+        }
+        if ($id === null) {
+            $this->jsonRpc(null, null, ['code' => -32600, 'message' => 'Request ID is required.'], 400);
+            return;
+        }
+
+        $result = match ($method) {
+            'server/discover' => ['supportedVersions' => $supported, 'capabilities' => self::CAPABILITIES],
+            'tools/list' => ['tools' => $this->tools()],
+            default => null,
+        };
+        if ($result !== null) {
+            $this->modernResult($id, $result + ['ttlMs' => 0, 'cacheScope' => 'private']);
+            return;
+        }
+        if ($method === 'tools/call') {
+            $this->handleModernToolCall($id, $params);
+            return;
+        }
+
+        $this->jsonRpc($id, null, ['code' => -32601, 'message' => 'Method not found.'], 404);
+    }
+
+    private function matchesNameHeader(mixed $target): bool
+    {
+        $name = $_SERVER['HTTP_MCP_NAME'] ?? null;
+        if (!is_string($target) || $name === null || !preg_match('/\A[\x20-\x7E\x09]+\z/', $name)) {
+            return false;
+        }
+        if (preg_match('/\A=\?base64\?([A-Za-z0-9+\/=]*)\?=\z/', $name, $encoded)) {
+            $name = base64_decode($encoded[1], true);
+        }
+
+        return $name === $target;
+    }
+
+    private function handleModernToolCall(string|int $id, \stdClass $params): void
+    {
+        $arguments = $params->arguments ?? null;
+        if (!in_array($params->name, array_column($this->tools(), 'name'), true)
+            || (property_exists($params, 'arguments') && !$arguments instanceof \stdClass)) {
+            $this->jsonRpc($id, null, ['code' => -32602, 'message' => 'Unknown tool or invalid tool arguments.'], 400);
+            return;
+        }
+
+        try {
+            $result = $this->callTool([
+                'name' => $params->name,
+                'arguments' => $arguments === null ? [] : json_decode(json_encode($arguments), true),
+            ]);
+            $this->modernResult($id, $result);
+        } catch (HttpError $error) {
+            if ($error->status === 429) {
+                header('Retry-After: ' . self::TOOL_QUOTA_WINDOW_SECONDS);
+                $this->jsonRpc($id, null, ['code' => -32000, 'message' => $error->getMessage()], 429);
+                return;
+            }
+
+            $this->modernResult($id, [
+                'isError' => true,
+                'content' => [['type' => 'text', 'text' => $error->getMessage()]],
+            ]);
+        } catch (\Throwable) {
+            $this->jsonRpc($id, null, ['code' => -32603, 'message' => 'Internal error.'], 500);
+        }
+    }
+
+    private function modernResult(string|int $id, array $result): void
+    {
+        $this->jsonRpc($id, [
+            'resultType' => 'complete',
+            '_meta' => [self::META_PREFIX . 'serverInfo' => self::SERVER_INFO],
+        ] + $result);
+    }
+
     private function responseFor(array $request): ?array
     {
         $id = $request['id'] ?? null;
@@ -72,6 +246,7 @@ final class McpController
             return match ($request['method']) {
                 'server/discover' => $this->message($id, $this->discover()),
                 'initialize' => $this->message($id, $this->initialize()),
+                'ping' => $this->message($id, (object)[]),
                 'tools/list' => $this->message($id, ['tools' => $this->tools()]),
                 'tools/call' => $this->message($id, $this->callTool($request['params'] ?? [])),
                 default => $this->message($id, null, ['code' => -32601, 'message' => 'Method not found.']),
@@ -86,9 +261,9 @@ final class McpController
     private function discover(): array
     {
         return [
-            'supportedVersions' => ['2025-06-18'],
-            'capabilities' => ['tools' => ['listChanged' => false]],
-            'serverInfo' => ['name' => 'manycontext-php', 'version' => '0.1.0'],
+            'supportedVersions' => [self::LEGACY_VERSION],
+            'capabilities' => self::CAPABILITIES,
+            'serverInfo' => self::SERVER_INFO,
             'instructions' => 'Stateless MCP endpoint for managing manycontext projects, tasks, task conversations, attachments, and documents stored in SQLite.',
         ];
     }
@@ -96,9 +271,9 @@ final class McpController
     private function initialize(): array
     {
         return [
-            'protocolVersion' => '2025-06-18',
-            'capabilities' => ['tools' => ['listChanged' => false]],
-            'serverInfo' => ['name' => 'manycontext-php', 'version' => '0.1.0'],
+            'protocolVersion' => self::LEGACY_VERSION,
+            'capabilities' => self::CAPABILITIES,
+            'serverInfo' => self::SERVER_INFO,
             'instructions' => 'Use tools/list and tools/call. No session state is retained by the server.',
         ];
     }
@@ -231,6 +406,10 @@ final class McpController
         $args = is_array($params['arguments'] ?? null) ? $params['arguments'] : [];
         $toolName = $params['name'];
         $user = $this->user ?? throw new HttpError(401, 'Unauthorized.');
+        if (!$this->repository->consumeMcpToolQuota($user['id'], self::TOOL_QUOTA_WINDOW_SECONDS, self::TOOL_QUOTA_MAX_CALLS)) {
+            throw new HttpError(429, 'Too many tool calls. Retry in a minute.');
+        }
+
         if (!in_array($toolName, [
             'manycontext_list_projects',
         ], true)) {
@@ -596,13 +775,17 @@ final class McpController
         ];
     }
 
-    private function authorized(): bool
+    private function authorized(?string $pathToken): bool
     {
         $header = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
-        $bearer = preg_match('/^Bearer\s+(.+)$/i', $header, $match) ? $match[1] : '';
         $queryToken = is_string($_GET['token'] ?? null) ? $_GET['token'] : '';
-        $token = $bearer ?: ($_SERVER['HTTP_X_MCP_TOKEN'] ?? '') ?: $queryToken;
-        $user = $token === '' ? null : $this->repository->findUser('mcpKey', (string)$token);
+        $token = match (true) {
+            preg_match('/^Bearer(?:[ \t]+(.*))?$/iD', $header, $match) === 1 => $match[1] ?? '',
+            isset($_SERVER['HTTP_X_MCP_TOKEN']) => $_SERVER['HTTP_X_MCP_TOKEN'],
+            $pathToken !== null => $pathToken,
+            default => $queryToken,
+        };
+        $user = $token === '' ? null : $this->repository->findUser('mcpKey', $token);
         if ($user === null) {
             return false;
         }

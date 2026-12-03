@@ -420,15 +420,84 @@ try {
     $missingProject = json_request('GET', $base . '/api/projects/ProjectToDelete');
     assert_same(404, $missingProject['status'], 'deleted project is not readable');
 
-    $unauthorized = mcp_request($base, $token, 'tools/list', [], false);
+    $unauthorized = mcp_request($base, $token, 'tools/list', auth: 'none');
     assert_same(401, $unauthorized['status'], 'rejects unauthenticated MCP');
 
     $discover = mcp_request($base, $token, 'server/discover');
     assert_same(200, $discover['status'], 'serves MCP discovery');
     assert_same('manycontext-php', $discover['json']['result']['serverInfo']['name'], 'returns MCP server info');
 
-    $queryAuthenticated = mcp_request($base, $token, 'server/discover', [], true, true);
+    $queryAuthenticated = mcp_request($base, $token, 'server/discover', auth: 'query');
     assert_same(200, $queryAuthenticated['status'], 'accepts MCP token from query string');
+
+    $pathInitialized = mcp_request($base, $token, 'initialize', [
+        'protocolVersion' => '2025-06-18',
+        'capabilities' => (object)[],
+        'clientInfo' => ['name' => 'manycontext-php-tests', 'version' => '0.1.0'],
+    ], auth: 'path');
+    assert_same(200, $pathInitialized['status'], 'initializes using only the MCP token in the path');
+    assert_same('2025-06-18', $pathInitialized['json']['result']['protocolVersion'], 'retains the legacy handshake on the token route');
+    assert_same(401, mcp_request($base, 'invalid-token', 'tools/list', auth: 'path')['status'], 'rejects an invalid MCP token in the path');
+    assert_same(404, json_request('POST', $base . '/mcp/invalid-token/extra')['status'], 'rejects extra path segments');
+
+    $legacyPathTools = mcp_request($base, $token, 'tools/list', auth: 'path');
+    assert_same(200, $legacyPathTools['status'], 'lists legacy tools using the token route');
+    assert_true(!isset($legacyPathTools['json']['result']['resultType']), 'retains the legacy list format');
+    assert_same(400, mcp_request($base, $token, 'tools/list', extraHeaders: ['MCP-Protocol-Version: 2025-11-25'])['status'], 'rejects an unsupported explicit legacy version');
+    assert_same(200, mcp_request($base, $token, 'tools/list', extraHeaders: ['MCP-Protocol-Version:', 'Origin: ' . $base])['status'], 'accepts the same origin and the legacy header fallback');
+    assert_same(401, mcp_request($base, $token, 'tools/list', auth: 'path', extraHeaders: ['Authorization: Bearer 0'])['status'], 'does not fall back to the URL when a bearer token is invalid');
+    assert_same(401, mcp_request($base, 'invalid-token', 'tools/list', auth: 'path', query: $token)['status'], 'does not fall back to query auth on the token route');
+    assert_same(403, mcp_request($base, $token, 'tools/list', auth: 'path', extraHeaders: ['Origin: https://invalid.example'])['status'], 'rejects a cross-origin request');
+    assert_same(200, mcp_request($base, $token, 'tools/list', auth: 'none', extraHeaders: ['X-MCP-Token: ' . $token])['status'], 'retains X-MCP-Token authentication');
+
+    $modern = '2026-07-28';
+    $modernDiscover = mcp_request($base, $token, 'server/discover', auth: 'path', version: $modern);
+    assert_same(200, $modernDiscover['status'], 'discovers modern MCP without initialization');
+    assert_same([$modern, '2025-06-18'], $modernDiscover['json']['result']['supportedVersions'], 'advertises modern and legacy revisions');
+    assert_same('manycontext-php', $modernDiscover['json']['result']['_meta']['io.modelcontextprotocol/serverInfo']['name'], 'reports server identity in modern metadata');
+
+    $modernTools = mcp_request($base, $token, 'tools/list', auth: 'path', version: $modern);
+    assert_same(200, $modernTools['status'], 'lists tools over modern MCP via the token route');
+    assert_same('complete', $modernTools['json']['result']['resultType'], 'marks modern discovery responses as complete');
+    assert_same(0, $modernTools['json']['result']['ttlMs'], 'sets explicit modern list TTL');
+    assert_same('private', $modernTools['json']['result']['cacheScope'], 'prevents cross-user reuse of list results');
+    assert_true(str_contains(strtolower($modernTools['headers']), 'cache-control: no-store'), 'prevents HTTP caching of secret URLs');
+
+    $callParams = ['name' => 'manycontext_list_projects'];
+    $modernCall = mcp_request($base, $token, 'tools/call', $callParams, auth: 'path', version: $modern);
+    assert_same(200, $modernCall['status'], 'runs a stateless tool call on the token route');
+    assert_same('complete', $modernCall['json']['result']['resultType'], 'wraps modern tool results');
+    assert_same(1, $modernCall['json']['result']['structuredContent']['count'], 'authenticates stateless tools as the key owner');
+    $outsiderCall = mcp_request($base, $outsiderToken, 'tools/call', $callParams, auth: 'path', version: $modern);
+    assert_same(0, $outsiderCall['json']['result']['structuredContent']['count'], 'preserves project permissions on the token route');
+
+    $missingMethodHeader = mcp_request($base, $token, 'tools/list', version: $modern, extraHeaders: ['Mcp-Method:']);
+    assert_same(400, $missingMethodHeader['status'], 'rejects missing modern Mcp-Method');
+    assert_same(-32020, $missingMethodHeader['json']['error']['code'], 'reports the modern header mismatch error');
+    $modernMetadataWithoutHeaders = mcp_request($base, $token, 'tools/list', version: $modern, extraHeaders: ['Mcp-Method:', 'MCP-Protocol-Version:']);
+    assert_same(-32020, $modernMetadataWithoutHeaders['json']['error']['code'], 'does not fall back to legacy when modern metadata lacks headers');
+    $wrongNameHeader = mcp_request($base, $token, 'tools/call', $callParams, version: $modern, extraHeaders: ['Mcp-Name: other_tool']);
+    assert_same(-32020, $wrongNameHeader['json']['error']['code'], 'rejects a mismatched Mcp-Name');
+    $encodedName = '=?base64?' . base64_encode($callParams['name']) . '?=';
+    assert_same(200, mcp_request($base, $token, 'tools/call', $callParams, version: $modern, extraHeaders: ['Mcp-Name: ' . $encodedName])['status'], 'decodes a Base64 Mcp-Name');
+    $missingCapabilities = mcp_request($base, $token, 'tools/list', ['_meta' => ['io.modelcontextprotocol/protocolVersion' => $modern]], version: $modern);
+    assert_same(-32602, $missingCapabilities['json']['error']['code'], 'rejects missing modern client capabilities');
+    $unsupported = mcp_request($base, $token, 'server/discover', version: '2099-01-01');
+    assert_same(400, $unsupported['status'], 'rejects an unsupported modern protocol version');
+    assert_same(-32022, $unsupported['json']['error']['code'], 'returns the unsupported protocol error');
+    assert_same($modern, $unsupported['json']['error']['data']['supported'][0], 'returns a supported revision to retry');
+    assert_same(404, mcp_request($base, $token, 'initialize', version: $modern)['status'], 'does not run legacy initialization in modern mode');
+    assert_same(-32602, mcp_request($base, $token, 'tools/call', ['name' => 'unknown_tool'], version: $modern)['json']['error']['code'], 'rejects an unknown modern tool as a protocol error');
+    $toolError = mcp_request($base, $token, 'tools/call', ['name' => 'manycontext_list_tasks', 'arguments' => (object)[]], version: $modern);
+    assert_same(true, $toolError['json']['result']['isError'], 'returns actionable execution errors inside modern tool results');
+
+    $quotaDb = new PDO('sqlite:' . $dbPath);
+    $quotaFixture = $quotaDb->prepare('UPDATE mcp_tool_usage SET window_end = :end, calls = 120 WHERE user_id = :id');
+    $quotaFixture->execute([':end' => time() + 60, ':id' => $outsider['json']['id']]);
+    assert_same(429, mcp_request($base, $outsiderToken, 'tools/call', $callParams, version: $modern)['status'], 'rate limits authenticated tool calls per user');
+    $quotaFixture->execute([':end' => time() - 1, ':id' => $outsider['json']['id']]);
+    assert_same(200, mcp_request($base, $outsiderToken, 'tools/call', $callParams, version: $modern)['status'], 'restores the tool quota after its window expires');
+    unset($quotaFixture, $quotaDb);
 
     $tools = mcp_request($base, $token, 'tools/list');
     assert_same(200, $tools['status'], 'lists MCP tools');
@@ -683,27 +752,61 @@ function json_request(string $method, string $url, ?array $body = null): array
     return decode_json(http_request($method, $url, $headers, $body === null ? null : json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)));
 }
 
-function mcp_request(string $base, string $token, string $method, array $params = [], bool $auth = true, bool $queryToken = false): array
-{
-    $headers = ['Content-Type: application/json', 'MCP-Protocol-Version: 2025-06-18'];
-    $url = $base . '/mcp';
-    if ($auth) {
-        if ($queryToken) {
-            $url .= '?token=' . rawurlencode($token);
-        } else {
-            $headers[] = 'Authorization: Bearer ' . $token;
+function mcp_request(
+    string $base,
+    string $token,
+    string $method,
+    array $params = [],
+    string $auth = 'bearer',
+    string $version = '2025-06-18',
+    array $extraHeaders = [],
+    ?string $query = null,
+): array {
+    $headers = [
+        'content-type' => 'Content-Type: application/json',
+        'accept' => 'Accept: application/json, text/event-stream',
+        'mcp-protocol-version' => 'MCP-Protocol-Version: ' . $version,
+    ];
+    if ($version !== '2025-06-18') {
+        $headers['mcp-method'] = 'Mcp-Method: ' . $method;
+        if ($method === 'tools/call') {
+            $headers['mcp-name'] = 'Mcp-Name: ' . ($params['name'] ?? '');
         }
     }
+    $url = $base . '/mcp';
+    switch ($auth) {
+        case 'bearer':
+            $headers['authorization'] = 'Authorization: Bearer ' . $token;
+            break;
+        case 'query':
+            $url .= '?token=' . rawurlencode($token);
+            break;
+        case 'path':
+            $url .= '/' . rawurlencode($token);
+            break;
+        case 'none':
+            break;
+        default:
+            throw new InvalidArgumentException('Unknown MCP authentication method.');
+    }
 
-    return decode_json(http_request('POST', $url, $headers, json_encode([
+    if ($query !== null) {
+        $url .= '?token=' . rawurlencode($query);
+    }
+    foreach ($extraHeaders as $header) {
+        $name = strtolower(explode(':', $header, 2)[0]);
+        $headers[$name] = $header;
+    }
+
+    return decode_json(http_request('POST', $url, array_values($headers), json_encode([
         'jsonrpc' => '2.0',
         'id' => random_int(1, 100000),
         'method' => $method,
         'params' => $params + [
             '_meta' => [
-                'io.modelcontextprotocol/protocolVersion' => '2025-06-18',
+                'io.modelcontextprotocol/protocolVersion' => $version,
                 'io.modelcontextprotocol/clientInfo' => ['name' => 'manycontext-php-tests', 'version' => '0.1.0'],
-                'io.modelcontextprotocol/clientCapabilities' => [],
+                'io.modelcontextprotocol/clientCapabilities' => (object)[],
             ],
         ],
     ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)));
